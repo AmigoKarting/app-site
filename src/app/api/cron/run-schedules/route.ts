@@ -7,6 +7,7 @@ import {
   dispatchDatedNotifications,
 } from "@/domain/auto-notifications/engine";
 import { logger } from "@/lib/logger";
+import { createAdminClient } from "@/lib/supabase/admin";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,15 +19,44 @@ function timingSafeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function authorize(request: Request): boolean {
+/**
+ * Deux clés acceptées :
+ *  1) CRON_SECRET (variable d'environnement) — Vercel Cron, GitHub Actions.
+ *  2) Le jeton `cron_token` qui vit uniquement dans le Vault de la base
+ *     Supabase. C'est la minuterie de la base (pg_cron + pg_net) qui
+ *     l'envoie ; on le fait vérifier par la base elle-même via la fonction
+ *     `verify_cron_token`, réservée au service role. Voir la migration
+ *     0034_cron_token.sql.
+ */
+async function authorize(request: Request): Promise<boolean> {
+  const header = request.headers.get("authorization") ?? "";
+
   const secret = process.env.CRON_SECRET;
   if (!secret) {
     logger.error("cron.misconfigured", { reason: "CRON_SECRET not set" });
+  } else if (timingSafeEqual(header, `Bearer ${secret}`)) {
+    return true;
+  }
+
+  if (!header.startsWith("Bearer ")) return false;
+  const token = header.slice("Bearer ".length);
+  if (token.length < 32 || token.length > 200) return false;
+
+  try {
+    const supabase = createAdminClient();
+    const { data, error } = await supabase.rpc("verify_cron_token", {
+      p_token: token,
+    });
+    if (error) {
+      logger.error("cron.verify_token.failed", { error: error.message });
+      return false;
+    }
+    return data === true;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "unknown error";
+    logger.error("cron.verify_token.failed", { error: message });
     return false;
   }
-  const header = request.headers.get("authorization") ?? "";
-  const expected = `Bearer ${secret}`;
-  return timingSafeEqual(header, expected);
 }
 
 /**
@@ -38,7 +68,7 @@ function authorize(request: Request): boolean {
  * appelle cet endpoint en GET/POST avec le header Authorization: Bearer <CRON_SECRET>.
  */
 async function handle(request: Request) {
-  if (!authorize(request)) {
+  if (!(await authorize(request))) {
     return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   }
 
