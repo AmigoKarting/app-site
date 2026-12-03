@@ -721,6 +721,10 @@ export interface Database {
         Args: { p_slug: string };
         Returns: void;
       };
+      verify_cron_token: {
+        Args: { p_token: string };
+        Returns: boolean;
+      };
     };
     Enums: {
       reminder_status: ReminderStatus;
